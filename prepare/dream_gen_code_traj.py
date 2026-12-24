@@ -1,25 +1,3 @@
-"""
-Dream_code_traj.py
-
-Generate trajectories using the Dream diffusion language model on the KodCode code dataset.
-
-Core logic:
-  - Provide the problem + reference answer together to the Dream model, letting it re-solve in its own way
-  - Each diffusion step decodes only 1 token (steps = max_new_tokens)
-  - Only keep trajectories that pass all test cases
-  - Output JSONL, with an extra "prompt" field (question with chat_template applied)
-
-Usage example:
-  python Dream_code_traj.py \
-      --model_name Dream-org/Dream-v0-Instruct-7B \
-      --parquet_path /path/to/KodCode-V1-SFT-R1/data/train-00000-of-00011.parquet \
-      --output_path outputs/kodcode_dream_traj.jsonl \
-      --max_new_tokens 256 \
-      --num_samples 1 \
-      --temperature 0.2 \
-      --top_p 0.95 \
-      --target_count 10000
-"""
 
 import argparse
 import json
@@ -54,10 +32,19 @@ def build_prompt(tokenizer, text: str) -> str:
     )
 
 
+def build_teacher_text(question: str, solution_ref: str) -> str:
+    return (
+        question
+        + "\nReference Answer: "
+        + solution_ref
+        + "\nAfter understanding the reference solution, please try to solve this problem "
+        "using your own approach below and just OUTPUT YOUR SOLUTION CODE, DON'T EXPLAIN IT:"
+    )
+
+
 
 
 def extract_code_from_text(text: str) -> str:
-    """Extract ```python ... ``` code block from model output; return original text if none found."""
     parts = text.split("```")
     if len(parts) >= 3:
         body = parts[1]
@@ -70,10 +57,6 @@ def extract_code_from_text(text: str) -> str:
 
 
 def run_tests(solution_code: str, test_code: str, timeout: int = 20) -> bool:
-    """
-    Write solution_code and test_code to a temp directory and run all test_* functions.
-    Return True if all pass, False otherwise.
-    """
     tmp = tempfile.mkdtemp(prefix="kodcode_dream_")
     try:
         sol_path = os.path.join(tmp, "solution.py")
@@ -141,21 +124,13 @@ def generate_dream_trajectory(
     alg_temp: float,
     block_length: int=32,
 ):
-    """
-    Call Dream model's diffusion_generate interface with steps = max_new_tokens,
-    i.e., each diffusion step decodes only 1 token.
-
-    Returns:
-        output_text : str, final generated text (truncated at first eos)
-        traj_dict   : dict, keys are "step0", "step1", ..., values are token id lists for the generation region at that step
-    """
     output = model.diffusion_generate(
         input_ids,
         attention_mask=attention_mask,
         max_new_tokens=max_new_tokens,
-        output_history=True,           # Collect intermediate states
+        output_history=True,
         return_dict_in_generate=True,
-        steps=max_new_tokens,          # Each step generates only 1 token
+        steps=max_new_tokens,
         temperature=temperature,
         top_p=top_p,
         alg=alg,
@@ -163,17 +138,14 @@ def generate_dream_trajectory(
         block_length=block_length,
     )
 
-    # Decode final output
     prompt_len = input_ids.shape[1]
-    final_ids = output.sequences[0]          # shape: (prompt_len + gen_len,)
+    final_ids = output.sequences[0]
     gen_ids = final_ids[prompt_len:].tolist()
     output_text = tokenizer.decode(gen_ids, skip_special_tokens=False)
     eos_token = tokenizer.eos_token
     if eos_token and eos_token in output_text:
         output_text = output_text.split(eos_token)[0]
 
-    # Organize trajectory: output.history is a list, each element shape=(batch, full_seq_len)
-    # Only keep the generation region (after prompt)
     traj_dict = {}
     for step_idx, h in enumerate(output.history):
         gen_part = h[0, prompt_len:].tolist()
@@ -182,7 +154,6 @@ def generate_dream_trajectory(
     return output_text, traj_dict
 
 
-# -- Main --
 
 def main():
     parser = argparse.ArgumentParser(
@@ -230,7 +201,6 @@ def main():
         args.model_name, trust_remote_code=True, padding_side="left"
     )
 
-    # -- Output file (supports resume) --
     out_dir = os.path.dirname(args.output_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -252,7 +222,6 @@ def main():
 
     out_f = open(args.output_path, "a", encoding="utf-8")
 
-    # -- Read Parquet --
     pf = pq.ParquetFile(args.parquet_path)
     total_rows = sum(pf.read_row_group(i).num_rows for i in range(pf.num_row_groups))
     display_total = total_rows if args.limit <= 0 else min(args.limit, total_rows)
@@ -292,20 +261,14 @@ def main():
             solution_ref = str(row.get("solution", ""))
             test_code = str(row.get("test", ""))
 
-            teacher_text = (
-                question
-                + "\nReference Answer: "
-                + solution_ref
-                + "\nAfter understanding the reference solution, please try to solve this problem "
-                "using your own approach below and just OUTPUT YOUR SOLUTION CODE, DON'T EXPLAIN IT:"
-            )
-
-            prompt_str = build_prompt(tokenizer, question)
-
-            teacher_prompt_str = build_prompt(tokenizer, teacher_text)
+            teacher_text = build_teacher_text(question, solution_ref)
+            student_prompt = build_prompt(tokenizer, question)
+            teacher_prompt = build_prompt(tokenizer, teacher_text)
+            if solution_ref and solution_ref in student_prompt:
+                raise RuntimeError("Reference solution leaked into the student prompt; refusing to collect this example.")
 
             encoded = tokenizer(
-                [teacher_prompt_str],
+                [teacher_prompt],
                 add_special_tokens=False,
                 padding=True,
                 return_tensors="pt",
@@ -333,7 +296,6 @@ def main():
 
                 code_text = extract_code_from_text(output_text)
 
-                # Only keep trajectories that pass all test cases
                 passed = run_tests(code_text, test_code, timeout=args.test_timeout)
                 success_rate = collected / total_attempts * 100 if total_attempts > 0 else 0.0
                 if not passed:
@@ -345,14 +307,14 @@ def main():
                       f"(success rate: {collected + 1}/{total_attempts} = {(collected + 1) / total_attempts * 100:.2f}%)")
 
                 rec = {
-                    "row_id": int(row_id),
                     "sample_id": int(sample_id),
-                    "prompt": prompt_str,          # Added: question with chat_template applied
                     "question": question,
-                    "solution_ref": solution_ref,
                     "teacher_text": teacher_text,
-                    # "trajectory": traj_dict,
+                    "prompt": student_prompt,
                     "output_text": output_text,
+                    "trajectory": traj_dict,
+                    "row_id": int(row_id),
+                    "solution_ref": solution_ref,
                     "solution_code": code_text,
                 }
                 out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -365,20 +327,7 @@ def main():
     progress.close()
     out_f.close()
 
-    # -- Summary statistics --
     final_rate = collected / total_attempts * 100 if total_attempts > 0 else 0.0
-    summary = {
-        "summary": "collection_stats",
-        "collected": collected,
-        "total_attempts": total_attempts,
-        "success_rate": round(final_rate, 4),
-        "processed_rows": processed,
-        "target_count": args.target_count,
-    }
-    # Append to JSONL
-    with open(args.output_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(summary, ensure_ascii=False) + "\n")
-
     print(f"[Done] Collected {collected} trajectories / Total attempts {total_attempts} / "
           f"Success rate {final_rate:.2f}% / Processed rows {processed}")
     print(f"[Done] Output: {args.output_path}")

@@ -1,25 +1,3 @@
-"""
-
-Generate trajectories using the Dream diffusion language model on GSM8k / competition_math datasets.
-
-Core logic:
-  - Each diffusion step decodes only 1 token (steps = max_new_tokens)
-  - If the model's final answer is correct, collect the complete trajectory (token sequence at each step)
-  - Trajectories are written in JSONL format, consistent with trajectory_generation.py
-
-Usage example:
-  python dream_gen_math_traj.py \
-      --model_name Dream-org/Dream-v0-Instruct-7B \
-      --output_path outputs/gsm8k_dream_traj.jsonl \
-      --dataset_name gsm8k \
-      --dataset_config main \
-      --dataset_split train \
-      --max_new_tokens 256 \
-      --num_samples 1 \
-      --temperature 0.2 \
-      --top_p 0.95 \
-      --limit 100
-"""
 
 import argparse
 import json
@@ -34,8 +12,6 @@ from datasets import load_dataset
 from tqdm import tqdm
 from transformers import AutoModel, AutoTokenizer
 
-# -- Reuse Parser / is_equiv --
-# Prefer importing from sibling eval directory; fallback to inline minimal version
 _DLLM_EVAL_PATH = os.path.join(
     os.path.dirname(__file__),
     "..",
@@ -44,7 +20,7 @@ _DLLM_EVAL_PATH = os.path.join(
 )
 if os.path.isdir(_DLLM_EVAL_PATH):
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-    from dllm_inference_acceleration_main.eval.parsers import Parser, is_equiv  # type: ignore
+    from dllm_inference_acceleration_main.eval.parsers import Parser, is_equiv
 else:
     import re as _re
 
@@ -128,7 +104,6 @@ else:
             return str1 == str2
 
 
-# -- Helper functions --
 
 def select_device():
     if torch.cuda.is_available():
@@ -161,20 +136,30 @@ def extract_pred(text: str):
     return pred_num if pred_num is not None else pred
 
 
-def extract_example(example, question_key: str, answer_key: str):
-    """Extract question, answer, and dataset type from a dataset sample."""
+def extract(example, question_key="", answer_key=""):
     if question_key and answer_key:
-        return example[question_key], example[answer_key], "custom"
-    if "question" in example and "answer" in example:
-        return example["question"], example["answer"], "gsm8k"
-    if "problem" in example and "solution" in example:
-        return example["problem"], example["solution"], "math"
-    raise ValueError(
-        "Cannot infer question/answer fields, please specify via --question_key and --answer_key."
+        raw_q, raw_a = example[question_key], example[answer_key]
+    elif "question" in example and "answer" in example:
+        raw_q, raw_a = example["question"], example["answer"]
+    elif "problem" in example and "solution" in example:
+        raw_q, raw_a = example["problem"], example["solution"]
+    else:
+        raise ValueError("Cannot infer question/answer fields, please specify via --question_key and --answer_key.")
+    answer_gt = Parser.extract_answer_gsm8k(raw_a)
+    if answer_gt is None:
+        answer_gt = Parser.extract_answer_boxed(raw_a)
+    return raw_q, raw_a, answer_gt
+
+
+def build_teacher_text(raw_q: str, raw_a: str) -> str:
+    return (
+        raw_q
+        + "\nReference Answer: " + raw_a
+        + "\nAfter understanding the reference answer, please try to solve this problem "
+        "using your own approach below and output a detailed solution process:"
     )
 
 
-# -- Trajectory generation (core) --
 
 @torch.no_grad()
 def generate_dream_trajectory(
@@ -189,22 +174,13 @@ def generate_dream_trajectory(
     alg_temp: float,
     block_length: int=32,
 ):
-    """
-    Call Dream model's diffusion_generate interface with steps = max_new_tokens,
-    i.e., each diffusion step decodes only 1 token.
-
-    Returns:
-        output_text  : str, final generated text (truncated after eos)
-        traj_dict    : dict, keys are "step0", "step1", ..., values are token id lists for the generation region
-                       (consistent with trajectory_generation.py format)
-    """
     output = model.diffusion_generate(
         input_ids,
         attention_mask=attention_mask,
         max_new_tokens=max_new_tokens,
-        output_history=True,          # Collect intermediate states
+        output_history=True,
         return_dict_in_generate=True,
-        steps=max_new_tokens,         # Each step generates only 1 token
+        steps=max_new_tokens,
         temperature=temperature,
         top_p=top_p,
         alg=alg,
@@ -212,29 +188,23 @@ def generate_dream_trajectory(
         block_length=block_length,
     )
 
-    # Decode final output
     prompt_len = input_ids.shape[1]
-    final_ids = output.sequences[0]          # shape: (prompt_len + gen_len,)
+    final_ids = output.sequences[0]
     gen_ids = final_ids[prompt_len:].tolist()
     output_text = tokenizer.decode(gen_ids, skip_special_tokens=False)
-    # Truncate at first eos
     eos_token = tokenizer.eos_token
     if eos_token and eos_token in output_text:
         output_text = output_text.split(eos_token)[0]
 
-    # Organize trajectory: output.history is a list, each element shape=(batch, full_seq_len)
-    # Only keep the generation region (after prompt), consistent with trajectory_generation.py
     traj_dict = {}
-    history = output.history  # List[Tensor(batch, seq_len)]
+    history = output.history
     for step_idx, h in enumerate(history):
-        # h: (batch_size, prompt_len + gen_len), take sample 0's generation region
         gen_part = h[0, prompt_len:].tolist()
         traj_dict[f"step{step_idx}"] = gen_part
 
     return output_text, traj_dict
 
 
-# -- Main --
 
 def main():
     parser = argparse.ArgumentParser(
@@ -268,12 +238,10 @@ def main():
     parser.add_argument("--answer_key", type=str, default="", help="Custom answer field name")
     args = parser.parse_args()
 
-    # -- Random seed --
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
-    # -- Device and model --
     device = select_device()
     dtype_map = {"cuda": torch.bfloat16, "mps": torch.float16, "cpu": torch.float32}
     dtype = dtype_map[device]
@@ -288,14 +256,12 @@ def main():
         args.model_name, trust_remote_code=True, padding_side="left"
     )
 
-    # -- Dataset --
     print(f"[INFO] Loading dataset: {args.dataset_name}/{args.dataset_config} split={args.dataset_split}")
     if args.dataset_config is not None:
       ds = load_dataset(args.dataset_name, args.dataset_config, split=args.dataset_split)
     else:
       ds = load_dataset(args.dataset_name, split=args.dataset_split)
 
-    # -- Output file --
     out_dir = os.path.dirname(args.output_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -305,27 +271,16 @@ def main():
     solved = 0
 
     for idx in tqdm(range(total), desc=f"dataset={args.dataset_name}"):
-        raw_q, raw_a, kind = extract_example(ds[idx], args.question_key, args.answer_key)
+        raw_q, raw_a, answer_gt = extract(ds[idx], args.question_key, args.answer_key)
 
-        # Extract ground-truth answer
-        if kind == "gsm8k":
-            answer_gt = Parser.extract_answer_gsm8k(raw_a)
-        else:
-            # math / custom: prefer boxed, otherwise raw text
-            answer_gt = Parser.extract_answer_boxed(raw_a)
+        teacher_text = build_teacher_text(raw_q, raw_a)
+        student_prompt = build_prompt(tokenizer, raw_q)
+        teacher_prompt = build_prompt(tokenizer, teacher_text)
+        if raw_a and raw_a in student_prompt:
+            raise RuntimeError("Reference answer leaked into the student prompt; refusing to collect this example.")
 
-        # Build question text: provide reference answer to the model, let it re-solve in its own way
-        question = (
-            f"Question: {raw_q}\n"
-            f"Reference Answer: {raw_a}\n"
-            f"After understanding the reference answer, please try to solve this problem "
-            f"using your own approach below and output a detailed solution process:"
-        )
-
-        # Build prompt and tokenize (batch_size=1, Dream does not support batch trajectory collection)
-        prompt_str = build_prompt(tokenizer, question)
         encoded = tokenizer(
-            [prompt_str],
+            [teacher_prompt],
             add_special_tokens=False,
             padding=True,
             return_tensors="pt",
@@ -333,7 +288,7 @@ def main():
         input_ids = encoded["input_ids"].to(device)
         attention_mask = encoded["attention_mask"].to(device)
 
-        counted = False  # Only count solved once per problem
+        counted = False
 
         for sample_id in range(args.num_samples):
             output_text, traj_dict = generate_dream_trajectory(
@@ -358,39 +313,21 @@ def main():
                     solved += 1
                     counted = True
 
-                # Collect trajectory record (format consistent with trajectory_generation.py)
                 record = {
-                    "dataset_name": args.dataset_name,
-                    "dataset_config": args.dataset_config,
-                    "dataset_split": args.dataset_split,
-                    "index": idx,
-                    "sample_id": sample_id,
-                    "prompt": prompt_str,
-                    "question": question,
-                    "answer_gt": answer_gt,
-                    "pred": pred,
-                    "prompt_len": int(input_ids.shape[1]),
-                    "trajectory": traj_dict,
+                    "sample_id": int(sample_id),
+                    "question": raw_q,
+                    "teacher_text": teacher_text,
+                    "prompt": student_prompt,
                     "output_text": output_text,
+                    "trajectory": traj_dict,
+                    "index": int(idx),
+                    "groundtruth": raw_a,
                 }
                 out_f.write(json.dumps(record, ensure_ascii=False) + "\n")
                 out_f.flush()
 
-    # -- Summary --
     accuracy = solved / total if total > 0 else 0.0
     print(f"Accuracy_any_success: {solved}/{total} = {accuracy * 100:.2f}%")
-    out_f.write(
-        json.dumps(
-            {
-                "summary": "any_success",
-                "solved": solved,
-                "total": total,
-                "accuracy": accuracy,
-            },
-            ensure_ascii=False,
-        )
-        + "\n"
-    )
     out_f.close()
 
 

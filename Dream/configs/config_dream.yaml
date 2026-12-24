@@ -1,4 +1,3 @@
-# config.yaml
 model:
   name: "Dream Path"
   trust_remote_code: true
@@ -14,12 +13,10 @@ training:
   weight_decay: 0.01
   bf16: True
   optim: "adamw_torch"
-  # warmup_ratio: 0.05
   max_grad_norm: 1
-  # group_by_length: False
   lr_scheduler_type: "constant"
   save_strategy: "epoch"
-  warmup_steps: 0  # 添加 warmup_steps 避免调度器问题
+  warmup_steps: 0
 
 lora:
   r: 128
@@ -36,5 +33,5 @@ lora:
   bias: "none"
   task_type: "CAUSAL_LM"
 data:
+  data_path: "../data/dream_math_traj.jsonl"
   sample_ratio: 1
-

@@ -81,6 +81,15 @@ def build_prompt(tokenizer, text):
     messages = [{"role": "user", "content": text}]
     return tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
 
+
+def build_teacher_text(question, solution_ref):
+    return (
+        question
+        + "\nReference Answer: " + solution_ref
+        + "\nAfter understanding the reference solution, please try to solve this problem using your own approach below and just OUTPUT YOUR SOLUTION CODE, DON'T EXPLAIN IT:"
+    )
+
+
 def extract_code_from_text(text):
     l = text.split("```")
     if len(l) >= 3:
@@ -176,7 +185,7 @@ def main():
         total_rows += rg.num_rows
     target = args.target_count
     collected = 0
-    total_attempts = 0   # Total generation attempts (including passed and failed)
+    total_attempts = 0
     processed = 0
     progress = tqdm(total=total_rows if args.limit <= 0 else min(args.limit, total_rows), desc="processing")
     for i in range(pf.num_row_groups):
@@ -196,9 +205,12 @@ def main():
                 question = str(row.get("question", ""))
                 solution_ref = str(row.get("solution", ""))
                 test_code = str(row.get("test", ""))
-                teacher_text = question + "\nReference Answer: " + solution_ref + "\nAfter understanding the reference solution, please try to solve this problem using your own approach below and just OUTPUT YOUR SOLUTION CODE, DON'T EXPLAIN IT:"
-                prompt_text = build_prompt(tokenizer, teacher_text)
-                encoded = tokenizer([prompt_text], add_special_tokens=False, padding=True, return_tensors="pt")
+                teacher_text = build_teacher_text(question, solution_ref)
+                student_prompt = build_prompt(tokenizer, question)
+                teacher_prompt = build_prompt(tokenizer, teacher_text)
+                if solution_ref and solution_ref in student_prompt:
+                    raise RuntimeError("Reference solution leaked into the student prompt; refusing to collect this example.")
+                encoded = tokenizer([teacher_prompt], add_special_tokens=False, padding=True, return_tensors="pt")
                 input_ids = encoded["input_ids"].to(model.device)
                 attention_mask = encoded["attention_mask"].to(model.device)
                 final_x, trajectory = generate_trajectory(
@@ -224,13 +236,14 @@ def main():
                       f"(success rate: {collected + 1}/{total_attempts} = {(collected + 1) / total_attempts * 100:.2f}%)")
                 traj_dict = {k: v.squeeze(0).tolist() for k, v in trajectory.items()}
                 rec = {
-                    "row_id": int(row_id),
                     "sample_id": int(sample_id),
                     "question": question,
-                    "solution_ref": solution_ref,
                     "teacher_text": teacher_text,
-                    "trajectory": traj_dict,
+                    "prompt": student_prompt,
                     "output_text": output_text,
+                    "trajectory": traj_dict,
+                    "row_id": int(row_id),
+                    "solution_ref": solution_ref,
                     "solution_code": code_text,
                 }
                 out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -245,19 +258,7 @@ def main():
     progress.close()
     out_f.close()
 
-    # -- Summary statistics --
     final_rate = collected / total_attempts * 100 if total_attempts > 0 else 0.0
-    summary = {
-        "summary": "collection_stats",
-        "collected": collected,
-        "total_attempts": total_attempts,
-        "success_rate": round(final_rate, 4),
-        "processed_rows": processed,
-        "target_count": target,
-    }
-    with open(args.output_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(summary, ensure_ascii=False) + "\n")
-
     print(f"[Done] Collected {collected} trajectories / Total attempts {total_attempts} / "
           f"Success rate {final_rate:.2f}% / Processed rows {processed}")
     print(f"[Done] Output: {args.output_path}")

@@ -151,14 +151,28 @@ def extract_pred(text):
     return pred_num if pred_num is not None else pred
 
 
-def extract_example(example, question_key, answer_key):
+def extract(example, question_key="", answer_key=""):
     if question_key and answer_key:
-        return example[question_key], example[answer_key], "custom"
-    if "question" in example and "answer" in example:
-        return example["question"], example["answer"], "gsm8k"
-    if "problem" in example and "solution" in example:
-        return example["problem"], example["solution"], "math"
-    raise ValueError("Cannot infer question/answer fields, please set --question_key and --answer_key.")
+        raw_q, raw_a = example[question_key], example[answer_key]
+    elif "question" in example and "answer" in example:
+        raw_q, raw_a = example["question"], example["answer"]
+    elif "problem" in example and "solution" in example:
+        raw_q, raw_a = example["problem"], example["solution"]
+    else:
+        raise ValueError("Cannot infer question/answer fields, please set --question_key and --answer_key.")
+    answer_gt = Parser.extract_answer_gsm8k(raw_a)
+    if answer_gt is None:
+        answer_gt = Parser.extract_answer_boxed(raw_a)
+    return raw_q, raw_a, answer_gt
+
+
+def build_teacher_text(raw_q, raw_a):
+    return (
+        raw_q
+        + "\nReference Answer: " + raw_a
+        + "\nAfter understanding the reference answer, please try to solve this problem "
+        "using your own approach below and output a detailed solution process:"
+    )
 
 
 def main():
@@ -203,28 +217,15 @@ def main():
     solved = 0
     for idx in tqdm(range(total), desc=f"dataset={args.dataset_name}"):
         example = ds[idx]
-        raw_q, raw_a, kind = extract_example(example, args.question_key, args.answer_key)
-        question = f"Question: {raw_q}\nAnswer:"
-        answer = example.get("answer", None)
-        if answer is None:
-            answer = example.get("solution", None)
-        
-        if kind == "gsm8k":
-            answer_gt = Parser.extract_answer_gsm8k(raw_a)
-        elif kind == "math":
-            answer_gt = Parser.extract_answer_boxed(raw_a)
-        else:
-            answer_gt = Parser.extract_answer_boxed(raw_a)
+        raw_q, raw_a, answer_gt = extract(example, args.question_key, args.answer_key)
 
-        question = (
-            f"Question: {raw_q}\n"
-            f"Reference Answer: {raw_a}\n"
-            f"After understanding the reference answer, please try to solve this problem "
-            f"using your own approach below and output a detailed solution process:"
-        )
+        teacher_text = build_teacher_text(raw_q, raw_a)
+        student_prompt = build_prompt(tokenizer, raw_q)
+        teacher_prompt = build_prompt(tokenizer, teacher_text)
+        if raw_a and raw_a in student_prompt:
+            raise RuntimeError("Reference answer leaked into the student prompt; refusing to collect this example.")
 
-        prompt = build_prompt(tokenizer, question)
-        encoded = tokenizer([prompt], add_special_tokens=False, padding=True, return_tensors="pt")
+        encoded = tokenizer([teacher_prompt], add_special_tokens=False, padding=True, return_tensors="pt")
         input_ids = encoded["input_ids"].to(device)
         attention_mask = encoded["attention_mask"].to(device)
         counted = False
@@ -255,23 +256,19 @@ def main():
                     counted = True
                 traj_dict = {k: v.squeeze(0).tolist() for k, v in trajectory.items()}
                 record = {
-                    "dataset_name": args.dataset_name,
-                    "index": idx,
-                    "sample_id": sample_id,
-                    "prompt": prompt,
-                    "question": question,
-                    "answer_gt": answer_gt,
-                    "pred": pred,
-                    "prompt_len": int(input_ids.shape[1]),
-                    "trajectory": traj_dict,
+                    "sample_id": int(sample_id),
+                    "question": raw_q,
+                    "teacher_text": teacher_text,
+                    "prompt": student_prompt,
                     "output_text": output_text,
-                    "answer": answer,
+                    "trajectory": traj_dict,
+                    "index": int(idx),
+                    "groundtruth": raw_a,
                 }
                 out_f.write(json.dumps(record, ensure_ascii=False) + "\n")
                 out_f.flush()
 
     print(f"Accuracy_any_success: {solved}/{total} = {solved/total*100:.2f}%")
-    out_f.write(json.dumps({"summary": "any_success", "solved": solved, "total": total, "accuracy": solved/total}, ensure_ascii=False) + "\n")
     out_f.close()
 
 

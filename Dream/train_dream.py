@@ -20,7 +20,6 @@ def load_config(config_path: str) -> Dict:
     return config
 
 def get_deepspeed_config(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Creating a DeepSpeed Configuration"""
     return {
         "train_batch_size": "auto",
         "train_micro_batch_size_per_gpu": "auto",
@@ -42,7 +41,6 @@ def get_deepspeed_config(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 def prepare_models(config: Dict[str, Any]):
-    """Prepare Student and Frozen Teacher models"""
     torch_dtype = config['model']['torch_dtype']
     model_name = config['model']['name']
     trust_remote_code = config['model']['trust_remote_code']
@@ -54,20 +52,17 @@ def prepare_models(config: Dict[str, Any]):
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    # 1. Load base model as Student
     student_model = AutoModel.from_pretrained(
         model_name,
         torch_dtype=getattr(torch, torch_dtype) if isinstance(torch_dtype, str) else torch_dtype,
         trust_remote_code=trust_remote_code,
     )
     
-    # 2. Deep copy base model as Teacher and freeze parameters
     teacher_model = copy.deepcopy(student_model)
     for param in teacher_model.parameters():
         param.requires_grad = False
     teacher_model.eval()
 
-    # 3. Inject LoRA into Student model
     lora_config = LoraConfig(
         r=config['lora']['r'],
         lora_alpha=config['lora']['lora_alpha'],
@@ -102,15 +97,26 @@ class TrajectoryDataset(Dataset):
         self.step_keys = [None] * len(self.data)
         self.index_map = []
         for record_idx, record in enumerate(self.data):
-            trajectory = record.get("trajectory", {})
-            # step0 (all Mask) -> stepN (Final answer)
+            trajectory = record.get("trajectory")
+            if trajectory is None:
+                raise ValueError(
+                    f"{self.data_path}: record {record_idx} is missing 'trajectory'. "
+                    "Please regenerate the JSONL with the updated prepare scripts."
+                )
+            if not isinstance(trajectory, dict):
+                raise ValueError(f"{self.data_path}: record {record_idx} has a non-dict 'trajectory'.")
             step_keys = sorted(trajectory.keys(), key=self._step_key_to_idx)
             if len(step_keys) < 2:
                 continue
+            self._validate_record(record_idx, record)
             self.step_keys[record_idx] = step_keys
-            # Exclude steps that cannot perform delta prediction
             for step_idx in range(len(step_keys) - 1):
                 self.index_map.append((record_idx, step_idx))
+        if not self.index_map:
+            raise ValueError(
+                f"{self.data_path}: no usable trajectory records found. "
+                "Please regenerate the JSONL with the updated prepare scripts."
+            )
         if self.sample_ratio < 1.0:
             target_size = int(len(self.index_map) * self.sample_ratio)
             if target_size < len(self.index_map):
@@ -124,6 +130,41 @@ class TrajectoryDataset(Dataset):
         return len(self.index_map)
 
     @staticmethod
+    def _get_reference_answer(record: Dict) -> str:
+        for key in ("groundtruth", "solution_ref"):
+            value = record.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+        return ""
+
+    def _validate_record(self, record_idx: int, record: Dict) -> None:
+        def fail(message: str) -> None:
+            raise ValueError(
+                f"{self.data_path}: record {record_idx} {message} "
+                "Please regenerate the JSONL with the updated prepare scripts."
+            )
+
+        for key in ("question", "teacher_text", "prompt"):
+            value = record.get(key)
+            if not isinstance(value, str) or not value.strip():
+                fail(f"must contain a non-empty string '{key}'.")
+        if not isinstance(record.get("output_text"), str):
+            fail("must contain a string 'output_text'.")
+        sample_id = record.get("sample_id")
+        if not isinstance(sample_id, int) or isinstance(sample_id, bool):
+            fail("must contain an integer 'sample_id'.")
+
+        prompt = record["prompt"]
+        teacher_text = record["teacher_text"]
+        reference = self._get_reference_answer(record)
+        if not reference:
+            fail("must contain a non-empty string 'groundtruth' (math schema) or 'solution_ref' (code schema).")
+        if reference in prompt or "Reference Answer:" in prompt:
+            fail("leaks the reference answer into the student prompt; 'prompt' must be built from the raw question only.")
+        if reference not in teacher_text or "Reference Answer:" not in teacher_text:
+            fail("has an invalid 'teacher_text': expected question + 'Reference Answer: ' + reference + ending instruction.")
+
+    @staticmethod
     def _step_key_to_idx(key: str) -> int:
         digits = "".join([c for c in key if c.isdigit()])
         return int(digits) if digits else 0
@@ -133,23 +174,18 @@ class TrajectoryDataset(Dataset):
         record = self.data[record_idx]
         prompt = record["prompt"]
         trajectory = record["trajectory"]
-        answer_gt = record.get("groundtruth", "") 
+        answer_gt = self._get_reference_answer(record)
         
         step_keys = self.step_keys[record_idx]
         
-        # Determine skip-step target (later steps have fewer masks)
         target_idx = min(step_idx + self.delta, len(step_keys) - 1)
         
         x_t = trajectory[step_keys[step_idx]]
         x_target = trajectory[step_keys[target_idx]]
         
-        # 1. Build Student (blind guess) input
         student_prompt_ids = self.tokenizer(prompt, add_special_tokens=False).input_ids
         student_input_ids = student_prompt_ids + x_t
         
-        # 2. Teacher Inputs
-        # Prepend Reference Answer after the first system message
-        # Find the end of the first system message (<|im_end|>) and insert Reference Answer before it
         if prompt.startswith("<|im_start|>system") and "<|im_end|>" in prompt:
             first_end = prompt.find("<|im_end|>")
             teacher_prompt_text = (
@@ -158,37 +194,30 @@ class TrajectoryDataset(Dataset):
                 prompt[first_end:]
             )
         else:
-            # If prompt format is unexpected, prepend a system message with Reference Answer
             teacher_prompt_text = f"<|im_start|>system\n\nReference Answer: {answer_gt}<|im_end|>\n" + prompt
             
         teacher_prompt_ids = self.tokenizer(teacher_prompt_text, add_special_tokens=False).input_ids
         teacher_input_ids = teacher_prompt_ids + x_t
         
-        # 3. Build hard labels (CE Target) and separate masks
-        # Only provide labels for the answer part; prompt part uses -100 to ignore
 
         labels_tail = []
-        ce_mask_tail = []   # CE region: currently MASK and Target is not MASK (has hard label)
-        kl_mask_tail = []   # KL region: currently MASK and Target is still MASK (no hard label, needs Teacher guidance)
+        ce_mask_tail = []
+        kl_mask_tail = []
         
         for tk_t, tk_target in zip(x_t, x_target):
             if tk_t == self.mask_token_id and tk_target != self.mask_token_id:
-                # CE region: currently MASK, Target revealed -> train with hard label
                 labels_tail.append(tk_target)
                 ce_mask_tail.append(1.0)
                 kl_mask_tail.append(0.0)
             elif tk_t == self.mask_token_id and tk_target == self.mask_token_id:
-                # KL region: currently MASK, Target still MASK -> use Teacher soft label
                 labels_tail.append(-100)
                 ce_mask_tail.append(0.0)
                 kl_mask_tail.append(1.0)
             else:
-                # Non-MASK position: not involved in any loss computation
                 labels_tail.append(-100)
                 ce_mask_tail.append(0.0)
                 kl_mask_tail.append(0.0)
                 
-        # Concatenate prompt part (prompt part does not contribute to loss)
         labels = [-100] * len(student_prompt_ids) + labels_tail
         student_ce_mask = [0.0] * len(student_prompt_ids) + ce_mask_tail
         student_kl_mask = [0.0] * len(student_prompt_ids) + kl_mask_tail
@@ -216,7 +245,6 @@ def build_collator(tokenizer: AutoTokenizer):
 
         from torch.nn.utils.rnn import pad_sequence
         
-        # Right Padding
         student_batch = pad_sequence(student_input_ids, batch_first=True, padding_value=pad_id)
         teacher_batch = pad_sequence(teacher_input_ids, batch_first=True, padding_value=pad_id)
         labels_batch = pad_sequence(labels, batch_first=True, padding_value=-100)
@@ -225,8 +253,6 @@ def build_collator(tokenizer: AutoTokenizer):
         student_kl_mask_batch = pad_sequence(student_kl_mask, batch_first=True, padding_value=0.0)
         teacher_kl_mask_batch = pad_sequence(teacher_kl_mask, batch_first=True, padding_value=0.0)
         
-        # Dream model uses bidirectional attention (is_causal=False), all tokens attend to each other without attention_mask
-        # Padding positions do not affect loss (labels and loss_mask are correctly handled)
 
         return {
             "student_input_ids": student_batch,
@@ -250,22 +276,16 @@ class DLMTrainer(Trainer):
         self.mask_token_id = mask_token_id
 
     def create_scheduler(self, num_training_steps: int, optimizer=None):
-        """
-        Override create_scheduler to fix LR scheduler param group mismatch with DeepSpeed + LoRA.
-        """
         import torch
         from torch.optim.lr_scheduler import LambdaLR
         
         optimizer = self.optimizer if optimizer is None else optimizer
         
-        # Get number of param groups
         num_param_groups = len(optimizer.param_groups)
         
-        # Create a constant LR scheduler
         def lr_lambda(current_step: int):
             return 1.0
         
-        # Create the same LR schedule for each param group
         lr_scheduler = LambdaLR(optimizer, [lr_lambda] * num_param_groups)
         
         self.lr_scheduler = lr_scheduler
@@ -275,31 +295,23 @@ class DLMTrainer(Trainer):
         if next(self.teacher_model.parameters()).device != model.device:
             self.teacher_model = self.teacher_model.to(model.device)
             
-        # ================== 1. Student Forward ==================
         student_outputs = model(
             input_ids=inputs["student_input_ids"],
         )
         student_logits = student_outputs.logits
-        # Dream model requires logits shift: logits[i] predicts token[i]
-        # Official approach: logits = cat([logits[:,:1], logits[:,:-1]], dim=1)
         student_logits = torch.cat([student_logits[:, :1, :], student_logits[:, :-1, :]], dim=1)
         
-        # ================== 2. Teacher Forward ==================
         with torch.no_grad():
             teacher_outputs = self.teacher_model(
                 input_ids=inputs["teacher_input_ids"],
             )
             teacher_logits = teacher_outputs.logits
-            # Teacher also requires logits shift
             teacher_logits = torch.cat([teacher_logits[:, :1, :], teacher_logits[:, :-1, :]], dim=1)
 
-        # ================== 3. Extract CE and KL region Logits ==================
-        # CE region: currently MASK and Target revealed (has hard label)
         s_ce_bool = inputs["student_ce_mask"].bool()
         ce_student_logits = student_logits[s_ce_bool]
         ce_labels = inputs["labels"][s_ce_bool]
 
-        # KL region: currently MASK and Target still MASK (no hard label, needs Teacher guidance)
         s_kl_bool = inputs["student_kl_mask"].bool()
         t_kl_bool = inputs["teacher_kl_mask"].bool()
         kl_student_logits = student_logits[s_kl_bool]
@@ -308,14 +320,11 @@ class DLMTrainer(Trainer):
         assert kl_student_logits.shape[0] == kl_teacher_logits.shape[0], \
             f"KL mask mismatch: student {kl_student_logits.shape[0]} vs teacher {kl_teacher_logits.shape[0]}"
 
-        # ================== 4. Dual Loss (spatially exclusive) ==================
-        # a. Trajectory CE Loss (only on mask tokens with hard labels)
         if ce_student_logits.numel() > 0 and (ce_labels != -100).any():
             loss_ce = F.cross_entropy(ce_student_logits, ce_labels, ignore_index=-100)
         else:
             loss_ce = torch.tensor(0.0, device=model.device)
 
-        # b. Privileged KL Loss (only on mask tokens without hard labels, still masked)
         if kl_student_logits.numel() > 0:
             p_teacher = F.softmax(kl_teacher_logits / self.tau, dim=-1)
             log_p_student = F.log_softmax(kl_student_logits / self.tau, dim=-1)
@@ -323,7 +332,6 @@ class DLMTrainer(Trainer):
         else:
             loss_kl = torch.tensor(0.0, device=model.device)
 
-        # total Loss
         if ce_student_logits.numel() == 0 and kl_student_logits.numel() == 0:
             loss = torch.tensor(0.0, device=model.device, requires_grad=True)
         else:
@@ -349,7 +357,6 @@ def main():
         remove_unused_columns=False, 
     )
     
-    # Save config to output_dir for reference
     output_dir = config['training']['output_dir']
     os.makedirs(output_dir, exist_ok=True)
     config_save_path = os.path.join(output_dir, "config_used.yaml")
@@ -357,14 +364,17 @@ def main():
         yaml.dump(config, f, default_flow_style=False, allow_unicode=True)
     print(f"Config saved to: {config_save_path}")
     
-    # Prepare student model and teacher model
     student_model, teacher_model, tokenizer = prepare_models(config)
 
-    sample_ratio = config.get("data", {}).get("sample_ratio", 1.0)
-    shuffle = config.get("data", {}).get("shuffle", True)
-    seed = config.get("data", {}).get("seed", 42)
+    data_config = config.get("data", {}) or {}
+    data_path = data_config.get("data_path")
+    if not data_path:
+        raise ValueError("Missing `data.data_path` in configs/config_dream.yaml (path to the trajectory JSONL).")
+    sample_ratio = data_config.get("sample_ratio", 1.0)
+    shuffle = data_config.get("shuffle", True)
+    seed = data_config.get("seed", 42)
     train_dataset = TrajectoryDataset(
-        data_path="/ossfs/workspace/dllm-inference-acceleration-main/data/dream_data.jsonl",
+        data_path=data_path,
         tokenizer=tokenizer,
         delta=6, 
         mask_token_id=151666,
