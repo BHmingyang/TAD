@@ -183,7 +183,7 @@ def main():
     parser.add_argument("--block_length", type=int, default=32)
     parser.add_argument("--steps", type=int, default=256)
     parser.add_argument("--num_samples", type=int, default=1)
-    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--dataset_name", type=str, default="gsm8k")

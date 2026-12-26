@@ -220,7 +220,7 @@ def main():
     parser.add_argument("--max_new_tokens", type=int, default=256, help="Max generated tokens (also the number of diffusion steps)")
     parser.add_argument("--block_length", type=int, default=32, help="Block length")
     parser.add_argument("--num_samples", type=int, default=1, help="Number of samples per problem")
-    parser.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature")
+    parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature")
     parser.add_argument("--top_p", type=float, default=0.95, help="Top-p for nucleus sampling")
     parser.add_argument("--alg", type=str, default="entropy", help="Dream decoding algorithm (entropy / origin etc.)")
     parser.add_argument("--alg_temp", type=float, default=0.0, help="Dream decoding algorithm temperature")
